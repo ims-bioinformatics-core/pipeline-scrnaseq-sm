@@ -10,6 +10,9 @@ one cluster (pericytes / SMC, endothelial / fibroblasts) are separated.
 Outputs in --outdir:
     cells_annotated.csv.gz          cell, sample, cluster, cell_type, UMAP coordinates (+ subcluster)
     cluster_annotation.csv          per cluster: assigned type, mean score of each type, cells
+    annotation_check.csv            per cluster: confidence, flags (low score, ambiguous, one sample, tiny,
+                                    reference panel suggests another type), top genes - read this first
+    heatmap_reference_types.png     clusters x broad reference cell types (finds types missing from the panel)
     composition.csv                 cells and proportion of each cell type per sample
     umap_celltype.png               UMAP coloured by cell type
     heatmap_cluster_scores.png      cluster x cell-type marker scores (z-scored per type)
@@ -54,7 +57,19 @@ parser.add_argument("--pseudobulk_dir", required=True)
 parser.add_argument("--plot_cols", default="")
 parser.add_argument("--group_cols", default="", help="metadata columns combined into the DESeq2 Group")
 parser.add_argument("--subcluster_types", default="")
+parser.add_argument("--min_score", type=float, default=0.0,
+                    help="a cluster whose best mean marker score is not above this is Unassigned")
 parser.add_argument("--subcluster_resolution", type=float, default=0.5)
+parser.add_argument("--clusters", default="",
+                    help="chosen_clusters.csv.gz from sc_resolution (cell,cluster); default: sc_cluster's cluster_key")
+parser.add_argument("--resolution_file", default="", help="chosen_resolution.txt from sc_resolution (names the column)")
+parser.add_argument("--reference_markers", default="",
+                    help="broad reference panel (cell_type,genes) for the annotation check; finds types missing from --markers")
+parser.add_argument("--cluster_markers", default="", help="cluster_markers.csv from sc_cluster (top genes in the check)")
+parser.add_argument("--check_low_score", type=float, default=0.2, help="check: flag a best mean score below this")
+parser.add_argument("--check_min_margin", type=float, default=0.1, help="check: flag best - second score below this")
+parser.add_argument("--check_max_sample_share", type=float, default=0.5,
+                    help="check: flag a cluster with more than this share of cells from one sample")
 parser.add_argument("--celltypes", default="", help="cell types to write pseudobulk for")
 parser.add_argument("--comparisons", default="", help="NUM_vs_REF,... (Group levels) to check replication for")
 parser.add_argument("--min_cells", type=int, default=10, help="min cells of a type for a sample to enter its pseudobulk")
@@ -75,6 +90,16 @@ def label(value):
 
 adata = sc.read_h5ad(args.h5ad)
 cluster_key = adata.uns["sc_cluster"]["cluster_key"]
+if args.clusters:
+    # clusters at the resolution chosen by sc_resolution (finest one with distinct + stable clusters)
+    res = Path(args.resolution_file).read_text().split()[0] if args.resolution_file else "chosen"
+    cluster_key = f"leiden_{res}"
+    chosen = pd.read_csv(args.clusters, index_col="cell", dtype={"cell": str, "cluster": str})["cluster"]
+    missing = adata.obs_names.difference(chosen.index)
+    if len(missing):
+        sys.exit(f"{len(missing)} cells have no cluster in {args.clusters}")
+    order_c = sorted(chosen.unique(), key=lambda x: int(x) if x.isdigit() else x)
+    adata.obs[cluster_key] = pd.Categorical(chosen.reindex(adata.obs_names), categories=order_c)
 use_rep = adata.uns["sc_cluster"]["use_rep"]
 n_pcs = int(adata.uns["sc_cluster"]["n_pcs"])
 print(f"[INFO] {adata.n_obs:,} cells, clusters from {cluster_key}")
@@ -104,10 +129,10 @@ score_cols = [f"score_{t}" for t in types]
 
 
 def assign(groups):
-    """Mean score per group -> best type (Unassigned if every mean is <= 0)."""
+    """Mean score per group -> best type (Unassigned if no mean is above --min_score)."""
     means = adata.obs.loc[groups.index, score_cols].groupby(groups, observed=True).mean()
     means.columns = types
-    best = means.idxmax(axis=1).where(means.max(axis=1) > 0, "Unassigned")
+    best = means.idxmax(axis=1).where(means.max(axis=1) > args.min_score, "Unassigned")
     return means, best
 
 
@@ -135,7 +160,7 @@ if sub_types:
                      n_iterations=2, directed=False, random_state=args.seed)
         sub_means = sub.obs[score_cols].groupby(sub.obs["subcluster"], observed=True).mean()
         sub_means.columns = types
-        sub_best = sub_means.idxmax(axis=1).where(sub_means.max(axis=1) > 0, "Unassigned")
+        sub_best = sub_means.idxmax(axis=1).where(sub_means.max(axis=1) > args.min_score, "Unassigned")
         sub.obs["cell_type"] = sub.obs["subcluster"].map(sub_best).astype(str)
         adata.obs.loc[sub.obs_names, "cell_type"] = sub.obs["cell_type"].to_numpy()
         adata.obs.loc[sub.obs_names, "subcluster"] = "s" + sub.obs["subcluster"].astype(str).to_numpy()
@@ -168,6 +193,114 @@ table = adata.obs[["sample", cluster_key, "subcluster", "cell_type"]].copy()
 table["UMAP1"], table["UMAP2"] = adata.obsm["X_umap"][:, 0], adata.obsm["X_umap"][:, 1]
 table.index.name = "cell"
 table.to_csv(out / "cells_annotated.csv.gz")
+
+# -----------------------------
+# Annotation check: flag doubtful clusters; compare with a broad reference panel
+# -----------------------------
+clusters_cat = adata.obs[cluster_key].astype("category")
+cl_names = clusters_cat.cat.categories.astype(str)
+onehot = sp.csr_matrix((np.ones(adata.n_obs), (clusters_cat.cat.codes.to_numpy(), np.arange(adata.n_obs))),
+                       shape=(len(cl_names), adata.n_obs))
+cl_sizes = np.asarray(onehot.sum(axis=1)).ravel()
+
+
+def cluster_gene_means(genes):
+    """Per cluster: mean expression (adata.X, log-normalised) and fraction of cells expressing each gene."""
+    genes = [g for g in dict.fromkeys(genes) if g in adata.var_names]
+    X = adata[:, genes].X
+    X = X if sp.issparse(X) else sp.csr_matrix(X)
+    m = np.asarray((onehot @ X).todense()) / cl_sizes[:, None]
+    pct = np.asarray((onehot @ (X > 0).astype(np.float32)).todense()) / cl_sizes[:, None]
+    return pd.DataFrame(m, index=cl_names, columns=genes), pd.DataFrame(pct, index=cl_names, columns=genes)
+
+
+means_s = means.copy(); means_s.index = means_s.index.astype(str)
+best_s = best.copy(); best_s.index = best_s.index.astype(str)
+ranked = np.sort(means_s.to_numpy(), axis=1)[:, ::-1]
+check = pd.DataFrame(index=pd.Index(cl_names, name="cluster"))
+check["cells"] = cl_sizes.astype(int)
+check["cell_type"] = best_s.reindex(cl_names)
+check["best_score"] = ranked[:, 0].round(3)
+check["second_type"] = [means_s.loc[c].drop(means_s.loc[c].idxmax()).idxmax() if len(types) > 1 else "" for c in cl_names]
+check["margin"] = (ranked[:, 0] - (ranked[:, 1] if len(types) > 1 else 0)).round(3)
+share = pd.crosstab(clusters_cat.astype(str), adata.obs["sample"].astype(str), normalize="index").reindex(cl_names)
+check["top_sample"] = share.idxmax(axis=1)
+check["top_sample_share"] = share.max(axis=1).round(3)
+
+ref_types = {}
+if args.reference_markers and Path(args.reference_markers).exists():
+    ref = pd.read_csv(args.reference_markers)
+    for _, row in ref.iterrows():
+        genes = [g.strip() for g in str(row["genes"]).split(";") if g.strip() in adata.var_names]
+        if genes:
+            ref_types[row["cell_type"]] = genes
+if ref_types:
+    gm, gpct = cluster_gene_means([g for gs in ref_types.values() for g in gs])
+    gz = (gm - gm.mean()) / gm.std(ddof=0).replace(0, 1)          # each gene z-scored across clusters
+    ref_score = pd.DataFrame({t: gz[g].mean(axis=1) for t, g in ref_types.items()})
+    ref_pct = pd.DataFrame({t: gpct[g].mean(axis=1) for t, g in ref_types.items()})
+    # a reference type only counts where its markers are really detected (not just "least low")
+    # ... and at least 2 of its genes (1 if it has only one) are each detected in >= 20% of the cells
+    ref_ngenes = pd.DataFrame({t: (gpct[g] >= 0.2).sum(axis=1) >= min(2, len(g)) for t, g in ref_types.items()})
+    ref_eligible = ref_score.where((ref_pct >= 0.3) & ref_ngenes)
+    check["reference_type"] = ref_eligible.idxmax(axis=1).fillna("")
+    check["reference_z"] = ref_eligible.max(axis=1).round(2)
+    check["reference_pct"] = [round(float(ref_pct.loc[c, t]), 2) if t else np.nan
+                              for c, t in zip(cl_names, check["reference_type"])]
+
+top_genes = {}
+if args.cluster_markers and Path(args.cluster_markers).exists():
+    cm = pd.read_csv(args.cluster_markers, dtype={"cluster": str})
+    top_genes = cm.groupby("cluster")["gene"].apply(lambda g: " ".join(g.head(10))).to_dict()
+check["top_genes"] = [top_genes.get(c, "") for c in cl_names]
+
+n_samples = adata.obs["sample"].nunique()
+panel_types = set(types)
+flags = []
+for c, r in check.iterrows():
+    f = []
+    if r["cell_type"] == "Unassigned":
+        f.append(f"unassigned (best score {r['best_score']} <= min_score {args.min_score})")
+    elif r["best_score"] < args.check_low_score:
+        f.append(f"low score {r['best_score']}")
+    if r["cell_type"] != "Unassigned" and len(types) > 1 and r["margin"] < args.check_min_margin:
+        f.append(f"ambiguous ({r['cell_type']} vs {r['second_type']}, margin {r['margin']})")
+    if n_samples > 2 and r["top_sample_share"] > args.check_max_sample_share:
+        f.append(f"{100 * r['top_sample_share']:.0f}% of cells from {r['top_sample']}")
+    if r["cells"] < 50:
+        f.append(f"tiny ({r['cells']} cells)")
+    weak = bool(f) and not (len(f) == 1 and f[0].startswith("tiny"))      # unassigned / low score / ambiguous / one sample
+    if ref_types and r["reference_type"] and r["reference_z"] >= 1.0 and r["reference_type"] != r["cell_type"]:
+        # reference hints only where the panel label is weak, or the reference match is very strong
+        if r["reference_type"] not in panel_types and (weak or r["reference_z"] >= 2.5):
+            f.append(f"reference: looks like {r['reference_type']} (not in marker panel)")
+        elif r["reference_type"] in panel_types and weak:
+            f.append(f"reference: looks like {r['reference_type']}")
+    flags.append("; ".join(f))
+check["flags"] = flags
+check.to_csv(out / "annotation_check.csv")
+flagged = check[check["flags"] != ""]
+print(f"[INFO] annotation check: {len(flagged)} of {len(check)} clusters flagged "
+      f"({int(flagged['cells'].sum()):,} cells) - see annotation_check.csv")
+for c, r in flagged.iterrows():
+    print(f"[WARN] cluster {c} ({r['cells']:,} cells, {r['cell_type']}): {r['flags']} | top genes: {r['top_genes']}")
+
+if ref_types:
+    rs = ref_score.clip(-2, 4)
+    fig, ax = plt.subplots(figsize=(0.45 * rs.shape[1] + 4, 0.3 * rs.shape[0] + 2.2))
+    im = ax.imshow(rs.to_numpy(), aspect="auto", cmap="magma_r", vmin=-1, vmax=3)
+    ax.set_xticks(range(rs.shape[1]))
+    ax.set_xticklabels([t.replace("_", " ") + ("" if t in panel_types else " *") for t in rs.columns],
+                       rotation=60, ha="right", fontsize=8)
+    ax.set_yticks(range(rs.shape[0]))
+    ax.set_yticklabels([f"{c}  →  {check.loc[c, 'cell_type'].replace('_', ' ')}" + ("  (!)" if check.loc[c, "flags"] else "")
+                        for c in rs.index], fontsize=8)
+    for (i, j) in zip(*np.where(ref_pct.reindex(index=rs.index, columns=rs.columns).to_numpy() >= 0.3)):
+        ax.text(j, i, "•", ha="center", va="center", fontsize=7, color="white")
+    plt.colorbar(im, ax=ax, fraction=0.04, label="reference marker expression (mean z across clusters)")
+    ax.set_title("Clusters vs broad reference cell types (* = not in marker panel, (!) = flagged,\n"
+                 "• = markers detected in >= 30% of the cluster's cells)", loc="left", fontsize=10)
+    fig.tight_layout(); fig.savefig(out / "heatmap_reference_types.png", dpi=150); plt.close(fig)
 
 # -----------------------------
 # Plots

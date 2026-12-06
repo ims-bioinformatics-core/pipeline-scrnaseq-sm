@@ -40,7 +40,6 @@ sc_doublets: true
 sc_n_hvg: 3000
 sc_n_pcs: 30
 sc_batch_key: "sample"                 # Harmony integration key ('none' = no integration)
-sc_resolutions: "0.2,0.5,1.0"
 sc_cluster_resolution: 0.5
 sc_plot_cols: "Condition 1,Sample sex,Batch"
 sc_group_cols: "Condition 1"           # DESeq2 Group = these columns joined; comparisons use its levels
@@ -52,3 +51,12 @@ lfc_threshold: 1.0
 padj_threshold: 0.05
 pathway_organism: "mouse"
 pathway_databases: "GO,KEGG,REACTOME"
+sc_min_marker_score: 0.1               # cluster whose best marker score is <= this -> Unassigned (default 0.1)
+sc_loupe: true                         # combined Loupe Browser file (sc_loupe/<sc_loupe_name>.cloupe); needs loupeR in r_env
+sc_loupe_name: "integrated"
+#sc_loupe_cols: "Condition 1,Sample sex,Batch"   # metadata columns shown in Loupe (default: sc_plot_cols + sc_group_cols)
+sc_cellxgene: true                     # sc_cellxgene/cellxgene.h5ad for the CELLxGENE explorer (cellxgene launch ...)
+#sc_cellxgene_drop_cols: "Pool,Sequence"   # obs columns to leave out
+sc_resolution_auto: true               # choose the Leiden resolution automatically (sc_resolution/); false = use sc_cluster_resolution
+#sc_resolution_grid: "0.1,0.2,0.3,0.5,0.75,1,1.5,2,3"   # resolutions tried
+#sc_resolution_min_purity: 0.75       # every cluster (>= 30 cells) must keep this share of neighbours inside it

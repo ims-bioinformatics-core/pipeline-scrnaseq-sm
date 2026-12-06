@@ -12,8 +12,8 @@ Outputs in --outdir:
     pca_variance.png              variance explained per PC (dashed = PCs used)
     pca_cells.png                 PC1 vs PC2 of cells before Harmony, by sample and metadata
     pca_pseudobulk_samples.png    sample-level PCA (like the bulk pipeline), by metadata
-    umap_clusters.png             UMAP coloured by cluster at each resolution
-    umap_metadata.png             UMAP coloured by sample and each --plot_cols column
+    umap_clusters.png             UMAP coloured by cluster at each resolution (annotation resolution framed)
+    barplot_metadata.png          share of each --plot_cols group per cluster, with "All cells" as reference
     umap_qc.png                   UMAP coloured by genes, UMIs, % mito, doublet score
     umap_split_groups.png         one panel per --split_cols group (cells of that group in colour)
     barplot_cluster_samples.png   cluster sizes and the share of each sample per cluster (integration check)
@@ -35,6 +35,8 @@ import anndata as ad
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from plot_cluster_metadata import plot_cluster_metadata   # scripts/ (same folder)
+from plot_umap_clusters import plot_umap_clusters
 import numpy as np
 import pandas as pd
 import scanpy as sc
@@ -266,17 +268,12 @@ fig.tight_layout(); fig.savefig(out / "pca_pseudobulk_samples.png", dpi=150); pl
 # -----------------------------
 # UMAP plots
 # -----------------------------
-fig, axes = grid(len(resolutions), ncol=min(3, len(resolutions)), w=6.5, h=6.0)
-for ax, r in zip(axes, resolutions):
-    key = f"leiden_{r:g}"
-    umap_cat(ax, key, f"Leiden resolution {r:g} ({adata.obs[key].nunique()} clusters)", labels_on_data=True)
-fig.tight_layout(); fig.savefig(out / "umap_clusters.png", dpi=150); plt.close(fig)
+# All resolutions; the one used for annotation (--cluster_resolution) is framed and titled
+plot_umap_clusters(adata.obs, umap, resolutions, args.cluster_resolution, out / "umap_clusters.png",
+                   palette=palette, seed=args.seed)
 
-meta_cols = ["sample"] + plot_cols
-fig, axes = grid(len(meta_cols))
-for ax, col in zip(axes, meta_cols):
-    umap_cat(ax, col)
-fig.tight_layout(); fig.savefig(out / "umap_metadata.png", dpi=150); plt.close(fig)
+# Share of each metadata group per cluster (sample share: barplot_cluster_samples.png below)
+plot_cluster_metadata(adata.obs, cluster_key, plot_cols, out / "barplot_metadata.png", palette=palette)
 
 fig, axes = grid(4, ncol=2, w=6.5, h=5.2)
 for ax, (col, title) in zip(axes, [("n_genes", "Genes per cell"), ("n_counts", "UMIs per cell"),

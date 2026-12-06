@@ -113,15 +113,22 @@ def _csv(key, default=""):
 
 sc_downstream     = str(config.get("sc_downstream", True)).lower() == "true"
 sc_dir            = os.path.join(RUN_DIR, DIR_FLAG, config.get("sc_analysis", "downstream_analysis"))
-sc_qc_dir         = os.path.join(sc_dir, "sc_qc")
-sc_qc_check_dir   = os.path.join(sc_dir, "sc_qc_check")
-sc_cluster_dir    = os.path.join(sc_dir, "sc_cluster")
-sc_annotate_dir   = os.path.join(sc_dir, "sc_annotate")
-sc_pseudobulk_dir = os.path.join(sc_dir, "sc_pseudobulk")
-sc_dge_dir        = os.path.join(sc_dir, "sc_dge")
-sc_pathway_dir    = os.path.join(sc_dir, "sc_pathway")
+# Folders numbered in the order the steps run
+sc_qc_dir         = os.path.join(sc_dir, "01_sc_qc")
+sc_qc_check_dir   = os.path.join(sc_dir, "02_sc_qc_check")
+sc_cluster_dir    = os.path.join(sc_dir, "03_sc_cluster")
+sc_resolution_dir = os.path.join(sc_dir, "04_sc_resolution")
+sc_annotate_dir   = os.path.join(sc_dir, "05_sc_annotate")
+sc_pseudobulk_dir = os.path.join(sc_dir, "06_sc_pseudobulk")
+sc_dge_dir        = os.path.join(sc_dir, "07_sc_dge")
+sc_pathway_dir    = os.path.join(sc_dir, "08_sc_pathway")
+sc_loupe_dir      = os.path.join(sc_dir, "09_sc_loupe")
+sc_cellxgene_dir  = os.path.join(sc_dir, "10_sc_cellxgene")
 
 sc_markers = config.get("sc_markers", "resources/markers_mouse_brain.csv")
+sc_reference_markers = config.get("sc_reference_markers", "resources/markers_reference_mouse_brain.csv") or ""
+if sc_reference_markers and not os.path.isabs(sc_reference_markers):
+    sc_reference_markers = os.path.join(config.get("pipeline_dir"), sc_reference_markers)
 if not os.path.isabs(sc_markers):
     sc_markers = os.path.join(config.get("pipeline_dir"), sc_markers)
 sc_threads        = int(config.get("sc_threads", 16))
@@ -129,6 +136,12 @@ sc_mem            = int(config.get("sc_mem", 200))          # GB, sc_cluster / s
 sc_plot_cols      = _csv("sc_plot_cols", "Condition 1,Sample sex,Batch")
 sc_group_cols     = _csv("sc_group_cols", "Condition 1,Sample sex")
 sc_celltypes      = _csv("sc_dge_celltypes")
+sc_loupe          = str(config.get("sc_loupe", True)).lower() == "true"     # combined .cloupe (needs loupeR in r_env)
+sc_loupe_name     = config.get("sc_loupe_name", "integrated")
+sc_loupe_cols     = _csv("sc_loupe_cols") or list(dict.fromkeys(sc_plot_cols + sc_group_cols))
+sc_cellxgene      = str(config.get("sc_cellxgene", True)).lower() == "true"   # h5ad for the CELLxGENE explorer
+# Resolution: chosen automatically (finest one with distinct + stable clusters) unless sc_resolution_auto: false
+sc_resolution_auto = str(config.get("sc_resolution_auto", True)).lower() == "true"
 sc_comparisons    = dict(config.get("sc_dge_comparisons", {}) or {})
 for _c, _ref in sc_comparisons.items():
     if not _c.endswith("_vs_" + str(_ref)):
@@ -183,6 +196,9 @@ rule all:
          os.path.join(sc_dge_dir, "dge_summary.csv")] if sc_downstream else [],
         expand(os.path.join(sc_pathway_dir, "{celltype}", "{comparison}", "GO_GSEA.csv"),
                celltype=sc_celltypes, comparison=sc_comparisons) if sc_downstream else [],
+        [os.path.join(sc_loupe_dir, f"{sc_loupe_name}.cloupe")] if (sc_downstream and sc_loupe) else [],
+        [os.path.join(sc_resolution_dir, "resolution_metrics.csv")] if (sc_downstream and sc_resolution_auto) else [],
+        [os.path.join(sc_cellxgene_dir, "cellxgene.h5ad")] if (sc_downstream and sc_cellxgene) else [],
 
 
 # -----------------------------
@@ -442,14 +458,14 @@ rule sc_cluster:
         h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad"),
         markers=os.path.join(sc_cluster_dir, "cluster_markers.csv"),
         umap=os.path.join(sc_cluster_dir, "umap_clusters.png"),
-        umap_meta=os.path.join(sc_cluster_dir, "umap_metadata.png"),
+        barplot_meta=os.path.join(sc_cluster_dir, "barplot_metadata.png"),
         pca=os.path.join(sc_cluster_dir, "pca_pseudobulk_samples.png")
     params:
         n_hvg=config.get("sc_n_hvg", 3000),
         n_pcs=config.get("sc_n_pcs", 30),
         batch_key=config.get("sc_batch_key", "sample"),
         n_neighbors=config.get("sc_n_neighbors", 15),
-        resolutions=",".join(_csv("sc_resolutions", "0.2,0.5,1.0")),
+        resolutions=str(config.get("sc_cluster_resolution", 0.5)),   # resolution choice itself: 04_sc_resolution
         cluster_resolution=config.get("sc_cluster_resolution", 0.5),
         plot_cols=",".join(sc_plot_cols),
         split_cols=",".join(sc_group_cols),
@@ -471,15 +487,51 @@ rule sc_cluster:
         """
 
 # -----------------------------
+# Resolution: highest Leiden resolution where every cluster (>= 30 cells) has neighbourhood purity >= 0.75
+# on the kNN graph (share of each cell's nearest neighbours in its own cluster)
+# -----------------------------
+rule sc_resolution:
+    input:
+        h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad")
+    output:
+        clusters=os.path.join(sc_resolution_dir, "chosen_clusters.csv.gz"),
+        resolution=os.path.join(sc_resolution_dir, "chosen_resolution.txt"),
+        markers=os.path.join(sc_resolution_dir, "cluster_markers.csv"),
+        metrics=os.path.join(sc_resolution_dir, "resolution_metrics.csv"),
+        report=os.path.join(sc_resolution_dir, "resolution_report.txt")
+    params:
+        resolutions=",".join(_csv("sc_resolution_grid", "0.1,0.2,0.3,0.5,0.75,1,1.5,2,3")),
+        min_purity=config.get("sc_resolution_min_purity", 0.75),
+        plot_cols=",".join(sc_plot_cols)
+    threads:
+        sc_threads
+    resources:
+        mem_mb=sc_mem * 1024
+    conda:
+        "pipeline-scrnaseq-sm_env"
+    shell:
+        """
+        python3 {SCRIPTS_DIR}/sc_resolution.py \
+            --h5ad "{input.h5ad}" --outdir "{sc_resolution_dir}" --resolutions "{params.resolutions}" \
+            --min_purity {params.min_purity} \
+            --plot_cols "{params.plot_cols}" --threads {threads}
+        """
+
+# -----------------------------
 # Cell types, subclustering, composition, pseudobulk per cell type
 # -----------------------------
 rule sc_annotate:
     input:
         h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad"),
         markers=sc_markers,
+        reference=[sc_reference_markers] if sc_reference_markers else [],
+        cluster_markers=os.path.join(sc_resolution_dir if sc_resolution_auto else sc_cluster_dir, "cluster_markers.csv"),
+        clusters=[os.path.join(sc_resolution_dir, "chosen_clusters.csv.gz")] if sc_resolution_auto else [],
+        resolution=[os.path.join(sc_resolution_dir, "chosen_resolution.txt")] if sc_resolution_auto else [],
         metadata=metadata
     output:
         cells=os.path.join(sc_annotate_dir, "cells_annotated.csv.gz"),
+        check=os.path.join(sc_annotate_dir, "annotation_check.csv"),
         umap=os.path.join(sc_annotate_dir, "umap_celltype.png"),
         composition=os.path.join(sc_annotate_dir, "composition.csv"),
         ncells=os.path.join(sc_pseudobulk_dir, "n_cells_per_sample.csv"),
@@ -492,6 +544,7 @@ rule sc_annotate:
         group_cols=",".join(sc_group_cols),
         subcluster_types=",".join(_csv("sc_subcluster_types")),
         subcluster_resolution=config.get("sc_subcluster_resolution", 0.5),
+        min_score=config.get("sc_min_marker_score", 0.1),   # same default for every project
         celltypes=",".join(sc_celltypes),
         comparisons=",".join(sc_comparisons),
         min_cells=config.get("sc_min_cells_pseudobulk", 10)
@@ -508,8 +561,65 @@ rule sc_annotate:
             --outdir "{sc_annotate_dir}" --pseudobulk_dir "{sc_pseudobulk_dir}" \
             --plot_cols "{params.plot_cols}" --group_cols "{params.group_cols}" \
             --subcluster_types "{params.subcluster_types}" --subcluster_resolution {params.subcluster_resolution} \
-            --celltypes "{params.celltypes}" --comparisons "{params.comparisons}" \
+            --min_score {params.min_score} --reference_markers "{input.reference}" \
+            --cluster_markers "{input.cluster_markers}" --clusters "{input.clusters}" \
+            --resolution_file "{input.resolution}" --celltypes "{params.celltypes}" --comparisons "{params.comparisons}" \
             --min_cells {params.min_cells} --threads {threads}
+        """
+
+# -----------------------------
+# Loupe Browser file: all samples, with the pipeline's UMAP, clusters, cell types and metadata
+# -----------------------------
+# Raw counts from the Cell Ranger filtered matrices for the cells that passed cell QC. Uses 10x loupeR
+# (installed in r_env); its EULA is accepted through AUTO_ACCEPT_EULA. Each sample's own Cell Ranger
+# Loupe file (Cell Ranger clustering only) stays in cellranger/<sample>/outs/cloupe.cloupe.
+rule sc_loupe:
+    input:
+        h5=expand(os.path.join(cellranger_dir, "{sample}", "outs", "filtered_feature_bc_matrix.h5"), sample=samples.keys()),
+        cells=os.path.join(sc_annotate_dir, "cells_annotated.csv.gz"),
+        metadata=metadata
+    output:
+        cloupe=os.path.join(sc_loupe_dir, f"{sc_loupe_name}.cloupe")
+    params:
+        meta_cols=",".join(sc_loupe_cols),
+        name=sc_loupe_name
+    resources:
+        mem_mb=sc_mem * 1024
+    conda:
+        "r_env"
+    shell:
+        """
+        mkdir -p "{sc_loupe_dir}/tmp"
+        # louper writes a temporary copy of the whole dataset: keep it off the node's small /tmp
+        export TMPDIR="{sc_loupe_dir}/tmp" AUTO_ACCEPT_EULA=yes
+        Rscript {SCRIPTS_DIR}/make_loupe.R \
+            --cells "{input.cells}" --metadata "{input.metadata}" --meta_cols "{params.meta_cols}" \
+            --out_dir "{sc_loupe_dir}" --out_name "{params.name}" --h5 {input.h5}
+        rm -rf "{sc_loupe_dir}/tmp"
+        """
+
+# -----------------------------
+# CELLxGENE explorer file: log-normalised expression (CSC), UMAP, cell types, clusters, metadata
+# -----------------------------
+# Open with:  pip install cellxgene && cellxgene launch cellxgene.h5ad
+rule sc_cellxgene:
+    input:
+        h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad"),
+        cells=os.path.join(sc_annotate_dir, "cells_annotated.csv.gz")
+    output:
+        h5ad=os.path.join(sc_cellxgene_dir, "cellxgene.h5ad")
+    params:
+        drop_cols=",".join(_csv("sc_cellxgene_drop_cols")),
+        title=config.get("sc_cellxgene_title", "") or os.path.basename(os.path.normpath(RUN_DIR))
+    resources:
+        mem_mb=sc_mem * 1024
+    conda:
+        "pipeline-scrnaseq-sm_env"
+    shell:
+        """
+        python3 {SCRIPTS_DIR}/make_cellxgene.py \
+            --h5ad "{input.h5ad}" --cells "{input.cells}" --out "{output.h5ad}" \
+            --drop_cols "{params.drop_cols}" --title "{params.title}"
         """
 
 # -----------------------------
