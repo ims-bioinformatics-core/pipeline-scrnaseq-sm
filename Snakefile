@@ -456,11 +456,12 @@ rule sc_cluster:
         metadata=metadata
     output:
         h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad"),
-        markers=os.path.join(sc_cluster_dir, "cluster_markers.csv"),
-        umap=os.path.join(sc_cluster_dir, "umap_clusters.png"),
-        barplot_meta=os.path.join(sc_cluster_dir, "barplot_metadata.png"),
+        # per-cluster files are made by sc_resolution for the final clusters, unless the resolution is fixed
+        clusters=[] if sc_resolution_auto else [os.path.join(sc_cluster_dir, f) for f in
+                  ("cluster_markers.csv", "umap_clusters.png", "barplot_metadata.png")],
         pca=os.path.join(sc_cluster_dir, "pca_pseudobulk_samples.png")
     params:
+        cluster_plots="--no_cluster_plots" if sc_resolution_auto else "",
         n_hvg=config.get("sc_n_hvg", 3000),
         n_pcs=config.get("sc_n_pcs", 30),
         batch_key=config.get("sc_batch_key", "sample"),
@@ -483,16 +484,17 @@ rule sc_cluster:
             --n_hvg {params.n_hvg} --n_pcs {params.n_pcs} --batch_key "{params.batch_key}" \
             --n_neighbors {params.n_neighbors} --resolutions "{params.resolutions}" \
             --cluster_resolution {params.cluster_resolution} --plot_cols "{params.plot_cols}" \
-            --split_cols "{params.split_cols}" --subsample "{params.subsample}" --threads {threads}
+            --split_cols "{params.split_cols}" --subsample "{params.subsample}" {params.cluster_plots} --threads {threads}
         """
 
 # -----------------------------
-# Resolution: highest Leiden resolution where every cluster (>= 30 cells) has neighbourhood purity >= 0.75
-# on the kNN graph (share of each cell's nearest neighbours in its own cluster)
+# Resolution for rough cell typing: the lowest one that still finds every cell type and labels >= 98% of cells
+# as the finest resolution does
 # -----------------------------
 rule sc_resolution:
     input:
-        h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad")
+        h5ad=os.path.join(sc_cluster_dir, "adata_clustered.h5ad"),
+        markers=sc_markers
     output:
         clusters=os.path.join(sc_resolution_dir, "chosen_clusters.csv.gz"),
         resolution=os.path.join(sc_resolution_dir, "chosen_resolution.txt"),
@@ -500,8 +502,9 @@ rule sc_resolution:
         metrics=os.path.join(sc_resolution_dir, "resolution_metrics.csv"),
         report=os.path.join(sc_resolution_dir, "resolution_report.txt")
     params:
-        resolutions=",".join(_csv("sc_resolution_grid", "0.1,0.2,0.3,0.5,0.75,1,1.5,2,3")),
-        min_purity=config.get("sc_resolution_min_purity", 0.75),
+        resolutions=",".join(_csv("sc_resolution_grid", "0.1,0.2,0.3,0.5,1")),
+        min_agreement=config.get("sc_resolution_min_agreement", 0.98),
+        min_score=config.get("sc_min_marker_score", 0.1),
         plot_cols=",".join(sc_plot_cols)
     threads:
         sc_threads
@@ -513,7 +516,7 @@ rule sc_resolution:
         """
         python3 {SCRIPTS_DIR}/sc_resolution.py \
             --h5ad "{input.h5ad}" --outdir "{sc_resolution_dir}" --resolutions "{params.resolutions}" \
-            --min_purity {params.min_purity} \
+            --markers "{input.markers}" --min_score {params.min_score} --min_agreement {params.min_agreement} \
             --plot_cols "{params.plot_cols}" --threads {threads}
         """
 

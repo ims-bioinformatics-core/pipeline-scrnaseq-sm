@@ -58,5 +58,5 @@ sc_loupe_name: "integrated"
 sc_cellxgene: true                     # sc_cellxgene/cellxgene.h5ad for the CELLxGENE explorer (cellxgene launch ...)
 #sc_cellxgene_drop_cols: "Pool,Sequence"   # obs columns to leave out
 sc_resolution_auto: true               # choose the Leiden resolution automatically (sc_resolution/); false = use sc_cluster_resolution
-#sc_resolution_grid: "0.1,0.2,0.3,0.5,0.75,1,1.5,2,3"   # resolutions tried
-#sc_resolution_min_purity: 0.75       # every cluster (>= 30 cells) must keep this share of neighbours inside it
+#sc_resolution_grid: "0.1,0.2,0.3,0.5,1"   # 04_sc_resolution: resolutions tried
+#sc_resolution_min_agreement: 0.98         # 04_sc_resolution: take the lowest resolution that finds every cell type and labels >= 98% of cells the same

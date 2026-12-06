@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Choose the Leiden resolution for annotation with one fast rule: neighbourhood purity on the kNN graph.
+"""Choose the Leiden resolution for ROUGH cell typing: the lowest one that still finds every cell type.
 
-Several resolutions are tried (default 0.1 ... 3) on the same integrated neighbour graph as sc_cluster. For every
-cluster, purity = mean over its cells of the share of the cell's nearest neighbours that are in the same cluster.
-A real cluster is a group of cells that are mostly each other's neighbours (purity close to 1); a cluster that
-only cuts a continuous population in two has many neighbours across the cut (low purity).
-Chosen: the HIGHEST resolution at which every cluster of >= --min_cells cells has purity >= --min_purity.
-Smaller clusters are too small to judge: they are reported but do not block a resolution.
-It needs no classifier (the graph is already there), so it takes seconds per resolution even for 500k+ cells.
-sc_annotate then labels the clusters; clusters with the same cell type are merged.
+A few resolutions are tried (default 0.1, 0.2, 0.3, 0.5, 1) on the same integrated neighbour graph as sc_cluster.
+At each one the clusters are labelled with the marker panel exactly as sc_annotate does, and clusters with the
+same label are merged. Chosen: the LOWEST resolution that
+  - finds every cell type found at the finest resolution (types with >= max(30, 0.05%) cells there), and
+  - gives the same label as the finest resolution to >= --min_agreement (98%) of the cells.
+Lower resolutions merge different cell types; higher ones only cut the same types into more pieces.
+Neighbourhood purity (mean share of a cell's nearest neighbours that are in its own cluster) is reported as
+supporting evidence: it falls as the resolution rises, so the chosen clustering is also the purest usable one.
 
 Outputs in --outdir:
   resolution_report.txt    the choice and the reason, in words (read this)
   purity_per_cluster.png   purity of every cluster at every resolution (the evidence)
   umap_clusters.png        UMAP at the first and last resolution and the chosen one (framed)
-  barplot_metadata.png     share of each metadata group per cluster (chosen resolution)
-  resolution_metrics.csv   per resolution: clusters, lowest / median purity, failing clusters, seconds
+  barplot_cluster_samples.png, barplot_metadata.png   share of each sample / metadata group per final cluster
+  dotplot_cluster_markers.png                         top 3 marker genes of each final cluster
+  resolution_metrics.csv   per resolution: clusters, cell types, label agreement, lost types, purity, seconds
   cluster_purity.csv       purity of every cluster at every resolution
   chosen_clusters.csv.gz, chosen_resolution.txt, cluster_markers.csv   read by sc_annotate
   timing.csv               seconds per step
@@ -72,7 +73,7 @@ def plot_purity(cl, m, chosen, outfile, min_purity, min_cells, seed=0):
     ax.set_xticks(range(len(res))); ax.set_xlim(-0.5, len(res) - 0.1)
     ax.set_xticklabels([f"{r:g}\n({int(m.loc[r, 'clusters'])})" for r in res], fontsize=8)
     ax.set_xlabel("Leiden resolution (clusters)"); ax.set_ylabel("Neighbourhood purity"); ax.set_ylim(y_lo, 1.02)
-    ax.set_title(f"Chosen {chosen:g}: highest resolution with every cluster at purity >= {min_purity}\n"
+    ax.set_title(f"Chosen {chosen:g}: lowest resolution that still finds every cell type (dotted line: purity {min_purity})\n"
                  f"(dot = cluster, size = cells; red = below, labelled 'cluster (cells)'; grey = under {min_cells} cells)",
                  loc="left", fontsize=10)
     for side in ["top", "right"]:
@@ -86,17 +87,19 @@ if "--replot" in sys.argv:
     cl_ = pd.read_csv(d / "cluster_purity.csv", dtype={"cluster": str})
     m_ = pd.read_csv(d / "resolution_metrics.csv", index_col="resolution")
     chosen_ = float(m_.index[m_["chosen"]][0])
-    thr = float((d / "resolution_report.txt").read_text().split("purity >=")[1].split()[0].rstrip(".,)"))
-    plot_purity(cl_, m_, chosen_, d / "purity_per_cluster.png", thr, 30)
+    plot_purity(cl_, m_, chosen_, d / "purity_per_cluster.png", 0.75, 30)
     print(f"[INFO] redrew {d / 'purity_per_cluster.png'}")
     sys.exit(0)
 
 p = argparse.ArgumentParser()
 p.add_argument("--h5ad", required=True, help="adata_clustered.h5ad from sc_cluster")
 p.add_argument("--outdir", required=True)
-p.add_argument("--resolutions", default="0.1,0.2,0.3,0.5,0.75,1,1.5,2,3")
-p.add_argument("--min_purity", type=float, default=0.75)
-p.add_argument("--min_cells", type=int, default=30, help="smaller clusters are reported but do not block a resolution")
+p.add_argument("--resolutions", default="0.1,0.2,0.3,0.5,1")
+p.add_argument("--markers", required=True, help="marker panel used by sc_annotate (cell_type,genes)")
+p.add_argument("--min_score", type=float, default=0.1, help="as sc_annotate: best score at or below this = Unassigned")
+p.add_argument("--min_agreement", type=float, default=0.98, help="share of cells labelled as at the finest resolution")
+p.add_argument("--min_purity", type=float, default=0.75, help="reference line in the plot and report only")
+p.add_argument("--min_cells", type=int, default=30, help="smaller clusters are drawn in grey")
 p.add_argument("--plot_cols", default="", help="metadata columns for barplot_metadata.png")
 p.add_argument("--threads", type=int, default=8)
 p.add_argument("--seed", type=int, default=0)
@@ -169,32 +172,49 @@ m["too_small"] = cl[~cl["assessed"]].groupby("resolution").size().reindex(m.inde
 m["leiden_s"] = [round(per_res[(r, "leiden_s")], 1) for r in m.index]
 m["purity_s"] = [round(per_res[(r, "purity_s")], 2) for r in m.index]
 
+# ---- label the clusters at every resolution, as sc_annotate does -------------------------------
+t0 = time.perf_counter()
+types = []
+for _, row in pd.read_csv(args.markers).iterrows():
+    genes = [g.strip() for g in str(row["genes"]).split(";") if g.strip() in adata.var_names]
+    if genes:
+        sc.tl.score_genes(adata, genes, score_name=f"score_{row['cell_type']}", random_state=args.seed)
+        types.append(row["cell_type"])
+scores = adata.obs[[f"score_{t}" for t in types]].set_axis(types, axis=1)
+cell_types = {}
+for r in resolutions:
+    means = scores.groupby(clusters[r]).mean()
+    best = means.idxmax(axis=1).where(means.max(axis=1) > args.min_score, "Unassigned")
+    cell_types[r] = best.reindex(clusters[r]).to_numpy()
+timed("cell-type labels", t0)
+
 # ---- the rule ----------------------------------------------------------------------------------
-passing = m.index[m["failing_clusters"] == 0]
-if len(passing):
-    chosen = float(passing.max())
-    reason = (f"the highest resolution at which every cluster of >= {args.min_cells} cells has neighbourhood "
-              f"purity >= {args.min_purity}")
-else:
-    chosen = float(m.index.min())
-    reason = f"no resolution had every cluster at purity >= {args.min_purity}; the lowest resolution is used"
+finest = resolutions[-1]
+n_ref = pd.Series(cell_types[finest]).value_counts().drop("Unassigned", errors="ignore")
+must_find = set(n_ref.index[n_ref >= max(30, 0.0005 * adata.n_obs)])
+m["cell_types"] = [len(set(cell_types[r]) - {"Unassigned"}) for r in m.index]
+m["unassigned_pct"] = [round(100 * float(np.mean(cell_types[r] == "Unassigned")), 2) for r in m.index]
+m["agreement"] = [round(float(np.mean(cell_types[r] == cell_types[finest])), 4) for r in m.index]
+m["lost_types"] = ["; ".join(sorted(must_find - set(cell_types[r]))) for r in m.index]
+# the finest resolution always qualifies, so there is always a choice
+chosen = float(m.index[(m["lost_types"] == "") & (m["agreement"] >= args.min_agreement)].min())
+reason = (f"the lowest resolution that finds every cell type and labels >= {100 * args.min_agreement:g}% of cells "
+          f"as resolution {finest:g} does")
 m["chosen"] = m.index == chosen
 m.to_csv(out / "resolution_metrics.csv")
 key = f"leiden_{chosen:g}"
 
-lines = [f"Chosen resolution: {chosen:g} ({int(m.loc[chosen, 'clusters'])} clusters)",
+lines = [f"Chosen resolution: {chosen:g} ({int(m.loc[chosen, 'clusters'])} clusters, merged by label into "
+         f"{int(m.loc[chosen, 'cell_types'])} cell types)",
          f"Why: {reason}.",
          "",
-         "Method: neighbourhood purity on the k-nearest-neighbour graph used for clustering. For each cell, the share",
-         f"of its {n_neighbors} nearest neighbours that are in the same cluster; averaged per cluster. A real cluster is a",
-         f"group of cells that are mostly each other's neighbours (purity >= {args.min_purity}); a cluster that only cuts a",
-         "continuous population in two has many neighbours across the cut. Finer resolutions are taken only while",
-         f"all their clusters stay pure. Clusters under {args.min_cells} cells are too small to judge and do not block.",
+         "Lower resolutions merge different cell types; higher ones only cut the same types into more pieces.",
+         f"Purity = share of a cell's {n_neighbors} nearest neighbours that are in its own cluster (supporting evidence).",
          "",
-         f"{'resolution':>10}  {'clusters':>8}  {'lowest purity':>13}  {'median purity':>13}  {'failing':>7}"]
+         f"{'resolution':>10}  {'clusters':>8}  {'cell types':>10}  {'same label':>10}  {'lowest purity':>13}  lost types"]
 for r, row in m.iterrows():
-    lines.append(f"{r:>10g}  {int(row['clusters']):>8}  {row['lowest_purity']:>13.2f}  {row['median_purity']:>13.2f}  "
-                 f"{int(row['failing_clusters']):>7}" + ("   <- chosen" if r == chosen else ""))
+    lines.append(f"{r:>10g}  {int(row['clusters']):>8}  {int(row['cell_types']):>10}  {100 * row['agreement']:>9.1f}%  "
+                 f"{row['lowest_purity']:>13.2f}  {row['lost_types'] or '-'}" + ("   <- chosen" if r == chosen else ""))
 fails = cl[~cl["passes"]]
 if len(fails):
     lines += ["", f"Clusters with purity < {args.min_purity}:"]
@@ -203,7 +223,7 @@ if len(fails):
               for r, g in fails.groupby("resolution")]
 small = cl[(~cl["assessed"]) & (cl["resolution"] == chosen)]
 if len(small):
-    lines += ["", f"Too small to judge at {chosen:g}: " + ", ".join(f"cluster {c} ({n} cells)"
+    lines += ["", f"Very small clusters at {chosen:g}: " + ", ".join(f"cluster {c} ({n} cells)"
                                                               for c, n in zip(small["cluster"], small["cells"]))]
 lines += ["", "Cell types: sc_annotate labels each cluster with the marker panel; clusters with the same label",
           "are merged into one cell type."]
@@ -221,6 +241,10 @@ sub = adata[idx].copy()
 sc.tl.rank_genes_groups(sub, groupby=key, method="wilcoxon", pts=True, use_raw=False)
 mk = [sc.get.rank_genes_groups_df(sub, group=c).head(100).assign(cluster=c) for c in sub.obs[key].cat.categories]
 pd.concat(mk).rename(columns={"names": "gene"}).to_csv(out / "cluster_markers.csv", index=False)
+top3 = {str(d["cluster"].iloc[0]): d.loc[d["logfoldchanges"] > 0, "names"].head(3).tolist() for d in mk}
+dp = sc.pl.dotplot(sub, {c: g for c, g in top3.items() if g}, groupby=key, standard_scale="var", show=False,
+                   return_fig=True)
+dp.savefig(out / "dotplot_cluster_markers.png", dpi=150, bbox_inches="tight"); plt.close("all")
 del sub
 timed("markers of chosen clusters", t0)
 
@@ -231,6 +255,7 @@ plot_umap_clusters(adata.obs, np.asarray(adata.obsm["X_umap"]), [resolutions[0],
                    out / "umap_clusters.png", seed=args.seed)
 plot_cols = [c.strip() for c in args.plot_cols.split(",") if c.strip() in adata.obs.columns]
 plot_cluster_metadata(adata.obs, key, plot_cols, out / "barplot_metadata.png")
+plot_cluster_metadata(adata.obs, key, ["sample"], out / "barplot_cluster_samples.png")
 
 tt = pd.Series(timing).round(1).rename("seconds"); tt.index.name = "step"
 tt.to_csv(out / "timing.csv")

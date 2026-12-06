@@ -18,13 +18,14 @@ Single-cell RNA-seq (10x Genomics) pipeline in Snakemake, built the same way as 
 | 4 | `cellranger_check` | Python (`plot_cellranger_metrics.py`) | `pipeline-bulkrnaseq-sm_env` | `cellranger_check/`: merged metrics table + per-sample QC barplots, grouped by `cellranger_check_cat` |
 | 5 | `merge_counts` | Python (`make_pseudobulk.py`) | `pipeline-bulkrnaseq-sm_env` | `merged-counts/merged_counts.csv`: pseudobulk (UMIs summed over cells) gene x sample, same layout as bulk; `n_cells.csv` |
 | 6 | `sex_check` | R (`plot_sex.R`, from bulk) | `dge_env` | `sample_check/heatmap_sex.png`: Xist vs Y-gene expression per sample, annotated with metadata sex |
-| 7 | `sc_qc`, `sc_qc_check` | scanpy, Scrublet | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/sc_qc/`, `sc_qc_check/`: per-cell QC and doublets; summary plots (gate for clustering) |
-| 8 | `sc_cluster` | scanpy, Harmony, Leiden | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/sc_cluster/`: integrated UMAP, clusters, markers |
-| 9 | `sc_annotate` | marker scores (`sc_markers`) | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/sc_annotate/`, `sc_pseudobulk/`: cell types, composition, pseudobulk per cell type |
-| 10 | `sc_loupe` | 10x loupeR (`make_loupe.R`) | `r_env` | `<sc_analysis>/sc_loupe/integrated.cloupe`: one Loupe Browser file for all samples with the pipeline's UMAP, Leiden clusters, cell types, sample and metadata (`sc_loupe_cols`) |
-| 10b | `sc_cellxgene` | Python (`make_cellxgene.py`) | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/sc_cellxgene/cellxgene.h5ad`: for the CELLxGENE explorer (`pip install cellxgene; cellxgene launch cellxgene.h5ad`): log-normalised expression (CSC), UMAP, cell types, subclusters, Leiden clusters, metadata, QC (`sc_cellxgene: false` to skip) |
-| 11 | `sc_dge`, `sc_dge_summary` | DESeq2 (pseudobulk) | `dge_env` | `<sc_analysis>/sc_dge/<celltype>/<comparison>/` |
-| 12 | `sc_pathway` | clusterProfiler | `dge_env` | `<sc_analysis>/sc_pathway/<celltype>/<comparison>/` |
+| 7 | `sc_qc`, `sc_qc_check` | scanpy, Scrublet | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/01_sc_qc/`, `02_sc_qc_check/`: per-cell QC and doublets; summary plots (gate for clustering) |
+| 8 | `sc_cluster` | scanpy, Harmony | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/03_sc_cluster/`: integrated data, PCA, UMAP |
+| 8b | `sc_resolution` | Leiden | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/04_sc_resolution/`: lowest resolution that still finds every cell type (read `resolution_report.txt`); cluster UMAP, barplots and markers for the final clusters |
+| 9 | `sc_annotate` | marker scores (`sc_markers`) | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/05_sc_annotate/`, `06_sc_pseudobulk/`: cell types, composition, pseudobulk per cell type |
+| 10 | `sc_loupe` | 10x loupeR (`make_loupe.R`) | `r_env` | `<sc_analysis>/09_sc_loupe/integrated.cloupe`: one Loupe Browser file for all samples with the pipeline's UMAP, Leiden clusters, cell types, sample and metadata (`sc_loupe_cols`) |
+| 10b | `sc_cellxgene` | Python (`make_cellxgene.py`) | `pipeline-scrnaseq-sm_env` | `<sc_analysis>/10_sc_cellxgene/cellxgene.h5ad`: for the CELLxGENE explorer (`pip install cellxgene; cellxgene launch cellxgene.h5ad`): log-normalised expression (CSC), UMAP, cell types, subclusters, Leiden clusters, metadata, QC (`sc_cellxgene: false` to skip) |
+| 11 | `sc_dge`, `sc_dge_summary` | DESeq2 (pseudobulk) | `dge_env` | `<sc_analysis>/07_sc_dge/<celltype>/<comparison>/` |
+| 12 | `sc_pathway` | clusterProfiler | `dge_env` | `<sc_analysis>/08_sc_pathway/<celltype>/<comparison>/` |
 
 `sc_loupe` needs 10x's loupeR in `r_env` (installed from the GitHub release `loupeR_Linux.tar.gz`; the 10x
 EULA is accepted through `AUTO_ACCEPT_EULA=yes` in the rule). Set `sc_loupe: false` to skip it. Each sample's

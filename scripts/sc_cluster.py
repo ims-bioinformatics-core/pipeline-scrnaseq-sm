@@ -5,6 +5,9 @@ Steps: keep cells with status "pass" (sc_qc) -> normalise (10k UMIs, log1p) -> h
 (per sample) -> PCA -> Harmony on --batch_key -> neighbours -> UMAP -> Leiden at several resolutions
 -> marker genes per cluster (at --cluster_resolution).
 
+With --no_cluster_plots (the pipeline default) umap_clusters, barplot_*, dotplot_* and cluster_markers are not made
+here: sc_resolution makes them for the final clusters.
+
 Outputs in --outdir:
     adata_clustered.h5ad          X = log-normalised, layers["counts"] = raw UMIs, obs = metadata + QC + clusters
     cluster_markers.csv           top marker genes per cluster (Wilcoxon, up to 1,000 cells per cluster)
@@ -53,6 +56,8 @@ parser.add_argument("--batch_key", default="sample", help="obs column for Harmon
 parser.add_argument("--n_neighbors", type=int, default=15)
 parser.add_argument("--resolutions", default="0.2,0.5,1.0")
 parser.add_argument("--cluster_resolution", type=float, default=0.5)
+parser.add_argument("--no_cluster_plots", action="store_true",
+                    help="skip per-cluster figures and markers (sc_resolution makes them at the final resolution)")
 parser.add_argument("--plot_cols", default="")
 parser.add_argument("--split_cols", default="", help="metadata columns combined into groups for umap_split_groups.png")
 parser.add_argument("--subsample", default="", help="optional: keep at most N cells per sample (for testing)")
@@ -268,12 +273,13 @@ fig.tight_layout(); fig.savefig(out / "pca_pseudobulk_samples.png", dpi=150); pl
 # -----------------------------
 # UMAP plots
 # -----------------------------
-# All resolutions; the one used for annotation (--cluster_resolution) is framed and titled
-plot_umap_clusters(adata.obs, umap, resolutions, args.cluster_resolution, out / "umap_clusters.png",
-                   palette=palette, seed=args.seed)
+if not args.no_cluster_plots:
+    # All resolutions; the one used for annotation (--cluster_resolution) is framed and titled
+    plot_umap_clusters(adata.obs, umap, resolutions, args.cluster_resolution, out / "umap_clusters.png",
+                       palette=palette, seed=args.seed)
 
-# Share of each metadata group per cluster (sample share: barplot_cluster_samples.png below)
-plot_cluster_metadata(adata.obs, cluster_key, plot_cols, out / "barplot_metadata.png", palette=palette)
+    # Share of each metadata group per cluster (sample share: barplot_cluster_samples.png below)
+    plot_cluster_metadata(adata.obs, cluster_key, plot_cols, out / "barplot_metadata.png", palette=palette)
 
 fig, axes = grid(4, ncol=2, w=6.5, h=5.2)
 for ax, (col, title) in zip(axes, [("n_genes", "Genes per cell"), ("n_counts", "UMIs per cell"),
@@ -293,43 +299,44 @@ if split_cols:
         style(ax, f"{lev}  (n = {sel.sum():,})")
     fig.tight_layout(); fig.savefig(out / "umap_split_groups.png", dpi=150); plt.close(fig)
 
-# Cluster sizes + sample share per cluster
-tab = pd.crosstab(adata.obs[cluster_key], adata.obs["sample"])
-share = tab.div(tab.sum(axis=1), axis=0)
-fig, (a1, a2) = plt.subplots(2, 1, figsize=(max(9, 0.35 * len(tab) + 4), 8), sharex=True,
-                             gridspec_kw={"height_ratios": [1, 2]})
-a1.bar(range(len(tab)), tab.sum(axis=1), color="#3b78c2")
-a1.set_ylabel("Cells"); a1.set_yscale("log")
-a1.set_title(f"Clusters ({cluster_key}): size and share of each sample", loc="left")
-bottom = np.zeros(len(tab))
-for smp, colour in zip(share.columns, palette(len(share.columns))):
-    a2.bar(range(len(tab)), share[smp], bottom=bottom, color=colour, width=0.85, label=smp)
-    bottom += share[smp].to_numpy()
-a2.set_ylabel("Share of cells"); a2.set_xticks(range(len(tab))); a2.set_xticklabels(tab.index)
-a2.set_xlabel("Cluster")
-a2.legend(frameon=False, fontsize=6, loc="upper left", bbox_to_anchor=(1.0, 1.0), ncol=2)
-for ax in (a1, a2):
-    for side in ["top", "right"]:
-        ax.spines[side].set_visible(False)
-fig.tight_layout(); fig.savefig(out / "barplot_cluster_samples.png", dpi=150); plt.close(fig)
+if not args.no_cluster_plots:
+    # Cluster sizes + sample share per cluster
+    tab = pd.crosstab(adata.obs[cluster_key], adata.obs["sample"])
+    share = tab.div(tab.sum(axis=1), axis=0)
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(max(9, 0.35 * len(tab) + 4), 8), sharex=True,
+                                 gridspec_kw={"height_ratios": [1, 2]})
+    a1.bar(range(len(tab)), tab.sum(axis=1), color="#3b78c2")
+    a1.set_ylabel("Cells"); a1.set_yscale("log")
+    a1.set_title(f"Clusters ({cluster_key}): size and share of each sample", loc="left")
+    bottom = np.zeros(len(tab))
+    for smp, colour in zip(share.columns, palette(len(share.columns))):
+        a2.bar(range(len(tab)), share[smp], bottom=bottom, color=colour, width=0.85, label=smp)
+        bottom += share[smp].to_numpy()
+    a2.set_ylabel("Share of cells"); a2.set_xticks(range(len(tab))); a2.set_xticklabels(tab.index)
+    a2.set_xlabel("Cluster")
+    a2.legend(frameon=False, fontsize=6, loc="upper left", bbox_to_anchor=(1.0, 1.0), ncol=2)
+    for ax in (a1, a2):
+        for side in ["top", "right"]:
+            ax.spines[side].set_visible(False)
+    fig.tight_layout(); fig.savefig(out / "barplot_cluster_samples.png", dpi=150); plt.close(fig)
 
-# -----------------------------
-# Cluster markers (subsampled for speed)
-# -----------------------------
-idx = (adata.obs.groupby(cluster_key, observed=True, group_keys=False)
-       .apply(lambda d: d.sample(min(len(d), 1000), random_state=args.seed)).index)
-sub = adata[idx].copy()
-sc.tl.rank_genes_groups(sub, groupby=cluster_key, method="wilcoxon", pts=True, use_raw=False)
-markers = sc.get.rank_genes_groups_df(sub, group=None)
-markers = markers[(markers["logfoldchanges"] > 0)].groupby("group", observed=True).head(50)
-markers = markers.rename(columns={"group": "cluster", "names": "gene"})
-markers.to_csv(out / "cluster_markers.csv", index=False)
-top3 = {c: markers.loc[markers["cluster"] == c, "gene"].head(3).tolist() for c in tab.index}
-top3 = {c: g for c, g in top3.items() if g}
-dp = sc.pl.dotplot(sub, top3, groupby=cluster_key, standard_scale="var", show=False, return_fig=True)
-dp.savefig(out / "dotplot_cluster_markers.png", dpi=150, bbox_inches="tight")
-plt.close("all")
-del sub
+    # -----------------------------
+    # Cluster markers (subsampled for speed)
+    # -----------------------------
+    idx = (adata.obs.groupby(cluster_key, observed=True, group_keys=False)
+           .apply(lambda d: d.sample(min(len(d), 1000), random_state=args.seed)).index)
+    sub = adata[idx].copy()
+    sc.tl.rank_genes_groups(sub, groupby=cluster_key, method="wilcoxon", pts=True, use_raw=False)
+    markers = sc.get.rank_genes_groups_df(sub, group=None)
+    markers = markers[(markers["logfoldchanges"] > 0)].groupby("group", observed=True).head(50)
+    markers = markers.rename(columns={"group": "cluster", "names": "gene"})
+    markers.to_csv(out / "cluster_markers.csv", index=False)
+    top3 = {c: markers.loc[markers["cluster"] == c, "gene"].head(3).tolist() for c in tab.index}
+    top3 = {c: g for c, g in top3.items() if g}
+    dp = sc.pl.dotplot(sub, top3, groupby=cluster_key, standard_scale="var", show=False, return_fig=True)
+    dp.savefig(out / "dotplot_cluster_markers.png", dpi=150, bbox_inches="tight")
+    plt.close("all")
+    del sub
 
 # -----------------------------
 # Save
